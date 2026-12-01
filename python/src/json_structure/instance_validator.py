@@ -34,13 +34,19 @@ import json
 import re
 import copy
 import datetime
+import base64
+import binascii
+import calendar
+from fractions import Fraction
 import uuid
 from urllib.parse import urlparse
 
 # Regular expressions for date, datetime, time, duration and JSON pointer.
 _DATE_REGEX = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _DATETIME_REGEX = re.compile(
-    r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+\-]\d{2}:\d{2})$'
+    r'([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]'
+    r'([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?'
+    r'([Zz]|[+\-][0-9]{2}:[0-9]{2})'
 )
 _TIME_REGEX = re.compile(r'^\d{2}:\d{2}:\d{2}(?:\.\d+)?$')
 # ISO 8601 duration pattern: P[n]Y[n]M[n]DT[n]H[n]M[n]S or P[n]W
@@ -48,6 +54,84 @@ _DURATION_REGEX = re.compile(
     r'^P(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$|^P\d+W$'
 )
 _JSONPOINTER_REGEX = re.compile(r'^#(\/[^\/]+)*$')
+
+
+def _is_rfc3339_datetime(value):
+    """Validate fields without converting or truncating the lexical timestamp.
+
+    Leap seconds must occupy UTC month-end 23:59; this does not maintain an
+    external IERS announcement table (which would also constrain future dates).
+    """
+    match = _DATETIME_REGEX.fullmatch(value)
+    if match is None:
+        return False
+    year, month, day, hour, minute, second = map(int, match.groups()[:6])
+    if not 1 <= month <= 12 or not 1 <= day <= calendar.monthrange(year, month)[1]:
+        return False
+    if hour > 23 or minute > 59 or second > 60:
+        return False
+    zone = match.group(7)
+    offset = 0
+    if zone not in ("Z", "z"):
+        offset_hour, offset_minute = int(zone[1:3]), int(zone[4:6])
+        if offset_hour > 23 or offset_minute > 59:
+            return False
+        offset = (offset_hour * 60 + offset_minute) * (1 if zone[0] == "+" else -1)
+    if second < 60:
+        return True
+    day_shift, utc_minute = divmod(hour * 60 + minute - offset, 24 * 60)
+    if utc_minute != 23 * 60 + 59:
+        return False
+    day += day_shift
+    if day < 1:
+        month -= 1
+        if month == 0:
+            year, month = year - 1, 12
+        day = calendar.monthrange(year, month)[1]
+    elif day > calendar.monthrange(year, month)[1]:
+        day, month = 1, month + 1
+        if month == 13:
+            year, month = year + 1, 1
+    return day == calendar.monthrange(year, month)[1]
+
+
+def _is_encoded_binary(value, encoding):
+    """Check RFC 4648 text without altering, inspecting or transcoding its bytes."""
+    try:
+        if encoding in ("base64", "base64url"):
+            alphabet = r"[A-Za-z0-9+/]" if encoding == "base64" else r"[A-Za-z0-9_-]"
+            pattern = rf"(?:{alphabet}{{4}})*(?:{alphabet}{{2}}==|{alphabet}{{3}}=)?"
+            if re.fullmatch(pattern, value) is None:
+                return False
+            base64.b64decode(value, altchars=b"-_" if encoding == "base64url" else None, validate=True)
+        elif encoding == "base16":
+            base64.b16decode(value)
+        elif encoding == "base32":
+            base64.b32decode(value)
+        elif encoding == "base32hex":
+            # b32hexdecode was added in Python 3.10; keep the Python 3.8 floor.
+            if re.fullmatch(r"[0-9A-V]*={0,6}", value) is None:
+                return False
+            alphabet = str.maketrans("0123456789ABCDEFGHIJKLMNOPQRSTUV", "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+            base64.b32decode(value.translate(alphabet))
+        else:
+            return False
+    except (binascii.Error, ValueError):
+        return False
+    return True
+
+
+def _is_multiple_of(value, divisor):
+    """Use exact decimal-value arithmetic, not binary remainders or tolerances."""
+    if isinstance(value, bool) or isinstance(divisor, bool):
+        return False
+    try:
+        # Interpret decimal text (including str(float)); Fraction avoids both
+        # binary division artefacts and Decimal context precision/rounding.
+        step = Fraction(str(divisor))
+        return step > 0 and (Fraction(str(value)) / step).denominator == 1
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return False
 
 
 class JSONStructureInstanceValidator:
@@ -246,7 +330,9 @@ class JSONStructureInstanceValidator:
             for t in schema_type:
                 backup = list(self.errors)
                 self.errors = []
-                self.validate_instance(instance, {"type": t}, path)
+                branch_schema = dict(schema)
+                branch_schema["type"] = t
+                self.validate_instance(instance, branch_schema, path, meta)
                 branch_errors = self.errors
                 self.errors = backup
                 if not branch_errors:
@@ -341,32 +427,32 @@ class JSONStructureInstanceValidator:
             if instance is not None:
                 self.errors.append(f"Expected null at {path}, got {type(instance).__name__}")
         elif schema_type == "int8":
-            if not isinstance(instance, int):
+            if isinstance(instance, bool) or not isinstance(instance, int):
                 self.errors.append(f"Expected int8 at {path}, got {type(instance).__name__}")
             elif not (-2**7 <= instance <= 2**7 - 1):
                 self.errors.append(f"int8 value at {path} out of range")
         elif schema_type == "uint8":
-            if not isinstance(instance, int):
+            if isinstance(instance, bool) or not isinstance(instance, int):
                 self.errors.append(f"Expected uint8 at {path}, got {type(instance).__name__}")
             elif not (0 <= instance <= 2**8 - 1):
                 self.errors.append(f"uint8 value at {path} out of range")
         elif schema_type == "int16":
-            if not isinstance(instance, int):
+            if isinstance(instance, bool) or not isinstance(instance, int):
                 self.errors.append(f"Expected int16 at {path}, got {type(instance).__name__}")
             elif not (-2**15 <= instance <= 2**15 - 1):
                 self.errors.append(f"int16 value at {path} out of range")
         elif schema_type == "uint16":
-            if not isinstance(instance, int):
+            if isinstance(instance, bool) or not isinstance(instance, int):
                 self.errors.append(f"Expected uint16 at {path}, got {type(instance).__name__}")
             elif not (0 <= instance <= 2**16 - 1):
                 self.errors.append(f"uint16 value at {path} out of range")
         elif schema_type == "int32" or schema_type == "integer":
-            if not isinstance(instance, int):
+            if isinstance(instance, bool) or not isinstance(instance, int):
                 self.errors.append(f"Expected {schema_type} at {path}, got {type(instance).__name__}")
             elif not (-2**31 <= instance <= 2**31 - 1):
                 self.errors.append(f"{schema_type} value at {path} out of range")
         elif schema_type == "uint32":
-            if not isinstance(instance, int):
+            if isinstance(instance, bool) or not isinstance(instance, int):
                 self.errors.append(f"Expected uint32 at {path}, got {type(instance).__name__}")
             elif not (0 <= instance <= 2**32 - 1):
                 self.errors.append(f"uint32 value at {path} out of range")
@@ -411,10 +497,10 @@ class JSONStructureInstanceValidator:
                 except ValueError:
                     self.errors.append(f"Invalid uint128 format at {path}")
         elif schema_type == "float8":
-            if not isinstance(instance, (int, float)):
+            if isinstance(instance, bool) or not isinstance(instance, (int, float)):
                 self.errors.append(f"Expected float8 at {path}, got {type(instance).__name__}")
         elif schema_type in ("float", "double"):
-            if not isinstance(instance, (int, float)):
+            if isinstance(instance, bool) or not isinstance(instance, (int, float)):
                 self.errors.append(f"Expected {schema_type} at {path}, got {type(instance).__name__}")
         elif schema_type == "decimal":
             if not isinstance(instance, str):
@@ -428,7 +514,7 @@ class JSONStructureInstanceValidator:
             if not isinstance(instance, str) or not _DATE_REGEX.match(instance):
                 self.errors.append(f"Expected date (YYYY-MM-DD) at {path}")
         elif schema_type == "datetime":
-            if not isinstance(instance, str) or not _DATETIME_REGEX.match(instance):
+            if not isinstance(instance, str) or not _is_rfc3339_datetime(instance):
                 self.errors.append(f"Expected datetime (RFC3339) at {path}")
         elif schema_type == "time":
             if not isinstance(instance, str) or not _TIME_REGEX.match(instance):
@@ -456,6 +542,8 @@ class JSONStructureInstanceValidator:
         elif schema_type == "binary":
             if not isinstance(instance, str):
                 self.errors.append(f"Expected binary (base64 string) at {path}")
+            elif not _is_encoded_binary(instance, schema.get("contentEncoding", "base64")):
+                self.errors.append(f"Invalid binary encoding at {path}")
         elif schema_type == "jsonpointer":
             if not isinstance(instance, str) or not _JSONPOINTER_REGEX.match(instance):
                 self.errors.append(f"Expected JSON pointer format at {path}")
@@ -701,7 +789,7 @@ class JSONStructureInstanceValidator:
                         errors.append(f"String shorter than minLength {schema['minLength']}")
                 if "pattern" in schema and isinstance(instance, str):
                     import re
-                    if not re.match(schema["pattern"], instance):
+                    if not re.fullmatch(schema["pattern"], instance):
                         errors.append(f"String does not match pattern {schema['pattern']}")
             if t in ("number", "integer", "float", "double", "float8", "decimal",
                      "int8", "uint8", "int16", "uint16", "int32", "uint32", 
@@ -710,7 +798,7 @@ class JSONStructureInstanceValidator:
                     errors.append(f"Number less than minimum {schema['minimum']}")
                 if "maximum" in schema and instance > schema["maximum"]:
                     errors.append(f"Number greater than maximum {schema['maximum']}")
-                if "multipleOf" in schema and instance % schema["multipleOf"] != 0:
+                if "multipleOf" in schema and not _is_multiple_of(instance, schema["multipleOf"]):
                     errors.append(f"Number not a multiple of {schema['multipleOf']}")
             if t == "array":
                 if "minItems" in schema and len(instance) < schema["minItems"]:
@@ -877,16 +965,8 @@ class JSONStructureInstanceValidator:
                                 f"Value at {path} is not less than exclusive maximum {excl_max}")
                 except Exception:
                     self.errors.append(f"Cannot evaluate exclusiveMaximum constraint at {path}")
-            if "multipleOf" in schema:
-                try:
-                    # Handle floating point precision issues
-                    multiple_of = schema["multipleOf"]
-                    quotient = instance / multiple_of
-                    # Check if the quotient is close to an integer within a small tolerance
-                    if abs(quotient - round(quotient)) > 1e-10:
-                        self.errors.append(f"Value at {path} is not a multiple of {schema['multipleOf']}")
-                except Exception:
-                    self.errors.append(f"Cannot evaluate multipleOf constraint at {path}")
+            if "multipleOf" in schema and not _is_multiple_of(instance, schema["multipleOf"]):
+                self.errors.append(f"Value at {path} is not a multiple of {schema['multipleOf']}")
         
         # String constraints.
         if schema.get("type") == "string":
@@ -905,7 +985,7 @@ class JSONStructureInstanceValidator:
             if "pattern" in schema:
                 try:
                     pattern = re.compile(schema["pattern"])
-                    if not pattern.search(instance):
+                    if not pattern.fullmatch(instance):
                         self.errors.append(f"String at {path} does not match pattern {schema['pattern']}")
                 except (re.error, TypeError):
                     self.errors.append(f"Invalid pattern constraint at {path}")

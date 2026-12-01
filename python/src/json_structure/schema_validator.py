@@ -61,6 +61,11 @@ class JSONStructureSchemaCoreValidator:
     COMPOSITION_KEYWORDS = {"allOf", "anyOf", "oneOf", "not", "if", "then", "else"}
     
     # Extended keywords for validation
+    NUMERIC_TYPES = {
+        "number", "integer", "float8", "float", "double", "decimal",
+        "int8", "uint8", "int16", "uint16", "int32", "uint32",
+        "int64", "uint64", "int128", "uint128",
+    }
     NUMERIC_VALIDATION_KEYWORDS = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}
     STRING_VALIDATION_KEYWORDS = {"minLength", "maxLength", "pattern", "format", "contentEncoding", "contentMediaType"}
     ARRAY_VALIDATION_KEYWORDS = {"minItems", "maxItems", "uniqueItems", "contains", "minContains", "maxContains"}
@@ -789,6 +794,16 @@ class JSONStructureSchemaCoreValidator:
             if not validation_enabled:
                 self._add_extension_keyword_warning("default", path)
  
+    @classmethod
+    def _is_numeric_schema_type(cls, type_name):
+        """Units apply to numeric values, including explicit-null numeric unions."""
+        members = type_name if isinstance(type_name, list) else [type_name]
+        numeric_members = [member for member in members if member != "null"]
+        return bool(numeric_members) and all(
+            isinstance(member, str) and member in cls.NUMERIC_TYPES
+            for member in numeric_members
+        )
+
     def _check_ucum_unit_keyword(self, obj, path):
         """
         Check the ucumUnit keyword from the JSONStructureUnits extension.
@@ -803,22 +818,14 @@ class JSONStructureSchemaCoreValidator:
         if not isinstance(ucum_unit, str):
             self._err("'ucumUnit' must be a string.", f"{path}/ucumUnit", ErrorCodes.SCHEMA_KEYWORD_INVALID_TYPE)
 
-        numeric_types = {
-            "number", "integer", "float", "double", "decimal",
-            "int32", "uint32", "int64", "uint64", "int128", "uint128"
-        }
         type_name = obj.get("type")
-        if not isinstance(type_name, str) or type_name not in numeric_types:
+        if not self._is_numeric_schema_type(type_name):
             self._err("'ucumUnit' can only appear in numeric schemas.", f"{path}/ucumUnit", ErrorCodes.SCHEMA_CONSTRAINT_TYPE_MISMATCH)
 
     def _check_units_keywords(self, obj, path):
         """
         Check the unit, currency, and symbols keywords from the JSONStructureUnits extension.
         """
-        numeric_types = {
-            "number", "integer", "float", "double", "decimal",
-            "int32", "uint32", "int64", "uint64", "int128", "uint128"
-        }
         units_enabled = "JSONStructureUnits" in self.enabled_extensions
 
         for keyword in ("unit", "currency", "symbols"):
@@ -838,7 +845,7 @@ class JSONStructureSchemaCoreValidator:
             self._err("'unit' must be a string.", f"{path}/unit", ErrorCodes.SCHEMA_KEYWORD_INVALID_TYPE)
 
         type_name = obj.get("type")
-        if not isinstance(type_name, str) or type_name not in numeric_types:
+        if not self._is_numeric_schema_type(type_name):
             self._err("'unit' can only appear in numeric schemas.", f"{path}/unit", ErrorCodes.SCHEMA_CONSTRAINT_TYPE_MISMATCH)
 
     def _check_relations_keywords(self, obj, path):
