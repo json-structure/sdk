@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-11-30
+
+### Fixed
+
+- Python: Accept numeric unit annotations on nullable numeric unions and
+  the smaller numeric primitives.
+- Python: Preserve sibling constraints when validating union branches and
+  apply patterns to the complete string.
+- Python: Validate binary text against its declared Core encoding.
+- Python: Reject impossible RFC 3339 datetime fields without truncating
+  fractional seconds or rewriting the input.
+- Python: Reject booleans as numeric primitive values while retaining zero.
+- Python: Evaluate numeric `multipleOf` constraints with exact decimal-text
+  arithmetic instead of floating remainders or tolerances.
+
+### Changed
+
+- Retain the Python publisher job's distributions as workflow artifacts
+  before PyPI upload.
+
 ## [0.8.2] - 2026-11-09
 
 ### Security
@@ -65,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial tracked release.
 
+[0.8.3]: https://github.com/json-structure/sdk/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/json-structure/sdk/compare/v0.8.0...v0.8.2
 [0.6.2]: https://github.com/json-structure/sdk/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/json-structure/sdk/compare/v0.6.0...v0.6.1
